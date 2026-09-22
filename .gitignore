@@ -1,0 +1,39 @@
+# ---- Data: never commit (too big, and licences don't allow re-sharing) ----
+AZ_ASR_DATA/
+data/
+*.flac
+*.wav
+*.mp3
+*.ogg
+*.parquet
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.jsonl
+
+# ---- Models and training outputs ----
+checkpoints/
+outputs/
+runs/
+wandb/
+*.pt
+*.bin
+*.safetensors
+
+# ---- Python ----
+venv/
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# ---- Secrets ----
+.env
+*.token
+
+# ---- System files ----
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
