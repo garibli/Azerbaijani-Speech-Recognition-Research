@@ -74,10 +74,6 @@ SOURCES = {
         kind="hf", repo="asmarhajizada/azerbaijani-audiobooks", patterns=None,
         license="none declared", commercial=False, priority=6, hours="~27 h read",
         note="No licence. Research only."),
-    "mergen_youtube": dict(
-        kind="hf", repo="MergenAI/YouTube-Labeled-full", patterns=None,
-        license="unknown", commercial=False, priority=7, hours="unknown",
-        note="Not in the ALMAZ roster. Check quality and licence before trusting."),
     "south_az": dict(
         kind="hf", repo="yoyo-research-group/south-azerbaijani-asr", patterns=None,
         license="CC-BY-4.0 (speakers may be synthetic)", commercial=False, priority=8,
@@ -162,15 +158,38 @@ def check_disk(root, need_gb=250):
 def read_tsv(path):
     if not path.exists():
         return []
-    with open(path, encoding="utf-8", newline="") as fh:
+    fh = open_text(path)
+    if fh is None:
+        return []
+    with fh:
         return list(csv.DictReader(fh, delimiter="\t", quoting=csv.QUOTE_NONE))
+
+
+def open_text(path):
+    """Opens a text file, trying a few encodings before giving up."""
+    for enc in ("utf-8-sig", "utf-8", "cp1256", "cp1254", "cp1251", "latin-1"):
+        try:
+            fh = open(path, encoding=enc, newline="")
+            fh.read(4096)
+            fh.seek(0)
+            return fh
+        except (UnicodeDecodeError, LookupError):
+            try:
+                fh.close()
+            except Exception:
+                pass
+    return None
 
 
 def read_table(path):
     """Yields dict rows from csv, tsv or jsonl files."""
+    fh = open_text(path)
+    if fh is None:
+        log(f"  Skipping {path.name}: cannot read its text encoding")
+        return
     suf = path.suffix.lower()
-    if suf == ".jsonl":
-        with open(path, encoding="utf-8") as fh:
+    try:
+        if suf == ".jsonl":
             for line in fh:
                 line = line.strip()
                 if line:
@@ -178,10 +197,13 @@ def read_table(path):
                         yield json.loads(line)
                     except json.JSONDecodeError:
                         continue
-    else:
-        delim = "\t" if suf == ".tsv" else ","
-        with open(path, encoding="utf-8", newline="") as fh:
+        else:
+            delim = "\t" if suf == ".tsv" else ","
             yield from csv.DictReader(fh, delimiter=delim)
+    except (UnicodeDecodeError, csv.Error) as e:
+        log(f"  Stopped reading {path.name}: {type(e).__name__}")
+    finally:
+        fh.close()
 
 
 def safe_extract(archive, dest):
@@ -433,9 +455,12 @@ def add_from_parquet(w, files, base):
                 break
         if audio_col is None and "audio" in names:
             audio_col = "audio"
-        if audio_col is None:
+        path_col = pick(names, FILE_COLS) if audio_col is None else None
+        if audio_col is None and path_col is None:
             log(f"  Skipping {f.name}: no audio column (columns: {names})")
             continue
+        if audio_col is None:
+            log(f"  {f.name}: audio comes from paths in '{path_col}'")
         text_col = pick(names, TEXT_COLS)
         spk_col, gen_col, id_col = pick(names, SPK_COLS), pick(names, GENDER_COLS), pick(names, ID_COLS)
         split_col = pick(names, ["split"])
@@ -444,6 +469,7 @@ def add_from_parquet(w, files, base):
             pa.types.is_integer(fld.type) or pa.types.is_floating(fld.type)
             or pa.types.is_boolean(fld.type) or pa.types.is_string(fld.type)
             or pa.types.is_large_string(fld.type))]
+        missing = 0
         rel = f.relative_to(base).as_posix()
         split = split_from_path(rel)
         log(f"  {rel}: audio='{audio_col}' text='{text_col}' speaker='{spk_col}'")
@@ -452,19 +478,32 @@ def add_from_parquet(w, files, base):
         for bi, batch in enumerate(pf.iter_batches(batch_size=64)):
             d = batch.to_pydict()
             for i in range(batch.num_rows):
-                a = d[audio_col][i]
-                data = a.get("bytes") if isinstance(a, dict) else a
-                if not data:
-                    continue
+                data = src = None
+                if audio_col:
+                    a = d[audio_col][i]
+                    data = a.get("bytes") if isinstance(a, dict) else a
+                    if not data:
+                        continue
+                else:
+                    v = d[path_col][i]
+                    for cand in (base / str(v), f.parent / str(v), Path(str(v))):
+                        if cand.exists() and cand.suffix.lower() in AUDIO_EXTS:
+                            src = cand
+                            break
+                    if src is None:
+                        missing += 1
+                        continue
                 uid = d[id_col][i] if id_col and d[id_col][i] is not None else f"{f.stem}_{bi}_{i}"
                 w.add(uid,
                       d[text_col][i] if text_col else "",
                       str(d[split_col][i]) if split_col else split,
-                      data=data,
+                      data=data, src=src,
                       speaker=short_hash(d[spk_col][i]) if spk_col else "",
                       gender=d[gen_col][i] if gen_col else "",
                       extra={c: d[c][i] for c in extra_cols},
                       labeled=text_col is not None)
+        if missing:
+            log(f"    {missing} rows skipped: the audio files are not in this repo")
 
 
 def add_from_webdataset(w, tars, base):
@@ -508,9 +547,17 @@ def add_from_webdataset(w, tars, base):
 def add_from_tables(w, tables, base):
     """csv, tsv or jsonl tables that point to audio files on disk."""
     used_any = False
+    index = {}
+    for q in base.rglob("*"):
+        if q.is_file() and q.suffix.lower() in AUDIO_EXTS and ".cache" not in q.parts:
+            index.setdefault(q.name.lower(), q)
     for t in tables:
-        rows = read_table(t)
-        first = next(rows, None)
+        try:
+            rows = read_table(t)
+            first = next(rows, None)
+        except Exception as e:
+            log(f"  Skipping {t.name}: {type(e).__name__}: {e}")
+            continue
         if not first or not isinstance(first, dict):
             continue
         cols = list(first.keys())
@@ -521,10 +568,10 @@ def add_from_tables(w, tables, base):
         def resolve(v):
             if not isinstance(v, str) or not v:
                 return None
-            for cand in (t.parent / v, base / v, Path(v)):
+            for cand in (t.parent / v, t.parent.parent / v, base / v, Path(v)):
                 if cand.exists() and cand.suffix.lower() in AUDIO_EXTS:
                     return cand
-            return None
+            return index.get(Path(v).name.lower())
 
         if resolve(first.get(fcol)) is None:
             continue
@@ -550,8 +597,13 @@ def prepare_generic(root, name, workers):
     if not raw.exists():
         log("  Not downloaded yet, skipping.")
         return
+    for z in sorted(raw.glob("*.zip")):
+        safe_extract(z, raw / "extracted")
     pats = cfg.get("patterns")
-    keep = lambda p: not pats or any(x in p.as_posix() for x in pats)
+    def keep(p):
+        if ".cache" in p.parts or ".git" in p.parts:
+            return False
+        return not pats or any(x in p.as_posix() for x in pats)
     pq_files = sorted(p for p in raw.rglob("*.parquet") if keep(p))
     tars = sorted(p for p in list(raw.rglob("*.tar")) + list(raw.rglob("*.tar.gz")) if keep(p))
     tables = sorted(p for ext in ("*.csv", "*.tsv", "*.jsonl") for p in raw.rglob(ext) if keep(p))
@@ -689,7 +741,11 @@ def prepare_source(root, name, workers, force=False):
     if (proc_dir(root, name) / ".done").exists() and not force:
         log("  Already prepared (use --force to redo).")
         return
-    PREPARE[SOURCES[name]["kind"]](root, name, workers)
+    try:
+        PREPARE[SOURCES[name]["kind"]](root, name, workers)
+    except Exception as e:
+        log(f"  [failed] {name}: {type(e).__name__}: {e}")
+        log("  Moving on to the next source. Nothing else is affected.")
 
 
 # ---------------------------------------------------------------------------
