@@ -256,51 +256,110 @@ def merge_by_original(timings, owner, original):
     return merged
 
 
-def decide(timings, duration, args):
-    words = [t["word"] for t in timings]
-    n = len(words)
-    keep_start, keep_end = 0, n
-    max_trim = max(1, int(n * args.max_trim_share))
+def letter_count(word):
+    return sum(1 for ch in word if ch.isalpha())
 
-    # cut weak words at the end (the usual case: audio stops, text keeps going)
-    while keep_end - keep_start > 1 and (keep_end - (n - max_trim)) > 0:
-        w = timings[keep_end - 1]
-        weak = w["prob"] < args.min_word_prob or w["frames"] <= 1
-        near_edge = w["end"] is None or w["end"] > duration - args.edge_seconds
-        if weak and (near_edge or w["frames"] <= 2):
-            keep_end -= 1
+
+def trim_edges(stats, original, duration, args):
+    """
+    Removes words at the start or end that the audio does not contain.
+
+    Datasets are often cut mid sentence while the text keeps the whole
+    sentence, so the last word or two have no sound behind them. This only
+    removes a word when its match is very weak AND it sits at the very edge
+    of the clip, and it never removes more than --max-trim-words per edge.
+    """
+    n = len(stats)
+    keep_a, keep_b = 0, n
+
+    def absent(i):
+        prob, frames, _, _ = stats[i]
+        if frames == 0:
+            return True
+        if prob >= args.trim_prob:
+            return False
+        # a word that is really spoken gets several frames per letter; one that
+        # is missing gets squashed into the minimum the aligner can give it
+        room = max(2.0, letter_count(original[i]) * args.min_frames_per_letter)
+        return frames <= room
+
+    cut = 0
+    while keep_b - keep_a > 1 and cut < args.max_trim_words:
+        _, _, _, end = stats[keep_b - 1]
+        at_edge = end < 0 or end > duration - args.edge_seconds
+        if absent(keep_b - 1) and at_edge:
+            keep_b -= 1
+            cut += 1
         else:
             break
-    # cut a weak word at the very start (audio begins mid word)
-    while keep_end - keep_start > 1 and keep_start < max_trim:
-        w = timings[keep_start]
-        weak = w["prob"] < args.min_word_prob or w["frames"] <= 1
-        near_edge = w["start"] is not None and w["start"] < args.edge_seconds
-        if weak and (near_edge or w["frames"] <= 2):
-            keep_start += 1
+
+    cut = 0
+    while keep_b - keep_a > 1 and cut < args.max_trim_words:
+        _, _, start, _ = stats[keep_a]
+        at_edge = start < 0 or start < args.edge_seconds
+        if absent(keep_a) and at_edge:
+            keep_a += 1
+            cut += 1
         else:
             break
+    return keep_a, keep_b
 
-    kept = timings[keep_start:keep_end]
+
+def score_clip(rec, original, duration, args):
+    """Turns stored word timings into a final text plus a verdict."""
+    stats = rec.get("w")
+    if stats is None:
+        return None
+    if rec["reason"]:
+        return dict(text="", prob=0.0, words_in=len(original), words_out=0,
+                    reason=rec["reason"], cut=0)
+    a, b = trim_edges(stats, original, duration, args)
+    kept = stats[a:b]
     if not kept:
-        return 0, 0, 0.0, "no_words_left"
-    probs = [t["prob"] for t in kept]
-    clip_prob = sum(probs) / len(probs)
+        return dict(text="", prob=0.0, words_in=len(original), words_out=0,
+                    reason="no_words_left", cut=len(original))
+    probs = [p for p, _, _, _ in kept]
+    prob = sum(probs) / len(probs)
     weak_share = sum(1 for p in probs if p < args.min_word_prob) / len(probs)
 
     reason = ""
-    if clip_prob < args.min_clip_prob:
+    if prob < args.min_clip_prob:
         reason = "low_match"
     elif weak_share > args.max_weak_share:
         reason = "many_weak_words"
+    elif rec.get("gap", 0) > args.max_gap:
+        reason = "missing_words"
     elif len(kept) < args.min_words:
         reason = "too_few_words"
-    return keep_start, keep_end, clip_prob, reason
+    return dict(text=" ".join(original[a:b]), prob=prob, words_in=len(original),
+                words_out=len(kept), reason=reason, cut=len(original) - len(kept))
 
 
 # ---------------------------------------------------------------------------
 def load_manifest(path):
     return [json.loads(line) for line in open(path, encoding="utf-8")]
+
+
+def explain(root, clip_id, args):
+    """Prints the word by word timings for one clip, so a decision can be checked."""
+    man = root / "manifests"
+    rec = next((r for r in load_manifest(man / "alignment.jsonl") if r["id"] == clip_id), None)
+    clip = next((c for c in load_manifest(man / "train.jsonl") if c["id"] == clip_id), None)
+    if rec is None or clip is None:
+        sys.exit(f"Clip {clip_id} not found.")
+    if not rec.get("w"):
+        sys.exit("This clip has no stored word timings.")
+    original = clip["text"].split()
+    a, b = trim_edges(rec["w"], original, clip["duration"], args)
+    log(f"\n{clip_id}  {clip['duration']:.2f} s  |  {clip['text']}\n")
+    log(f"  {'word':<20}{'score':>8}{'frames':>8}{'letters':>9}{'room':>7}{'start':>8}{'end':>8}   kept")
+    for i, (prob, frames, start, end) in enumerate(rec["w"]):
+        room = max(2.0, letter_count(original[i]) * args.min_frames_per_letter)
+        log(f"  {original[i][:20]:<20}{prob:>8.3f}{frames:>8}{letter_count(original[i]):>9}"
+            f"{room:>7.1f}{start:>8.2f}{end:>8.2f}   {'yes' if a <= i < b else 'NO'}")
+    log(f"\n  A word is removed only if score < {args.trim_prob}, frames <= room, "
+        f"and it sits within {args.edge_seconds}s of the clip edge.")
+    log(f"  Unexplained sound cluster: {rec.get('gap', 0)}")
 
 
 def rebuild(root, args):
@@ -318,29 +377,32 @@ def rebuild(root, args):
     hours = defaultdict(lambda: [0.0, 0.0])
     reasons = Counter()
     trimmed_clips = 0
+    old_format = 0
     for c in train:
         a = scored.get(c["id"])
         if a is None:
             continue  # not aligned yet
-        src = c["source"]
-        if not a["reason"]:
-            if a["prob"] < args.min_clip_prob:
-                a["reason"] = "low_match"
-            elif a.get("gap", 0) > args.max_gap:
-                a["reason"] = "missing_words"
-            elif a["words_out"] < args.min_words:
-                a["reason"] = "too_few_words"
-        if a["reason"]:
-            dropped.append({**c, "align": a})
-            hours[src][1] += c["duration"] / 3600
-            reasons[a["reason"]] += 1
+        res = score_clip(a, c["text"].split(), c["duration"], args)
+        if res is None:
+            old_format += 1
             continue
-        if a["text"] != c["text"]:
+        src = c["source"]
+        if res["reason"]:
+            dropped.append({**c, "align": {k: v for k, v in a.items() if k != "w"},
+                            "drop_reason": res["reason"]})
+            hours[src][1] += c["duration"] / 3600
+            reasons[res["reason"]] += 1
+            continue
+        if res["text"] != c["text"]:
             trimmed_clips += 1
-        kept.append({**c, "text": a["text"], "text_before_align": c["text"],
-                     "align_prob": round(a["prob"], 3), "align_gap": a.get("gap", 0),
-                     "words_cut": a["words_in"] - a["words_out"]})
+        kept.append({**c, "text": res["text"], "text_before_align": c["text"],
+                     "align_prob": round(res["prob"], 3), "align_gap": a.get("gap", 0),
+                     "words_cut": res["cut"]})
         hours[src][0] += c["duration"] / 3600
+
+    if old_format:
+        log(f"\n  {old_format} clips were aligned by an older version and hold no word")
+        log("  timings, so they cannot be re-trimmed. Delete alignment.jsonl and align again.")
 
     with open(man / "train_clean.jsonl", "w", encoding="utf-8") as fh:
         for r in kept:
@@ -361,33 +423,52 @@ def rebuild(root, args):
     log(f"\nWritten: {man / 'train_clean.jsonl'}")
 
 
-def threshold_report(root):
-    rows = load_manifest(root / "manifests" / "alignment.jsonl")
-    dur = {c["id"]: c["duration"] for c in load_manifest(root / "manifests" / "train.jsonl")}
-    ok = [r for r in rows if r["reason"] in ("", "low_match", "missing_words", "too_few_words")]
-    total = sum(dur.get(r["id"], 0) for r in ok) / 3600
+def threshold_report(root, args):
+    rows = {r["id"]: r for r in load_manifest(root / "manifests" / "alignment.jsonl")}
+    train = load_manifest(root / "manifests" / "train.jsonl")
+    scored, missing = [], 0
+    for c in train:
+        a = rows.get(c["id"])
+        if a is None:
+            continue
+        res = score_clip(a, c["text"].split(), c["duration"], args)
+        if res is None:
+            missing += 1
+            continue
+        if res["reason"] in ("", "low_match", "missing_words", "too_few_words"):
+            scored.append((res["prob"], a.get("gap", 0), c["duration"], res["cut"]))
+    if missing:
+        log(f"  {missing} clips are from an older version with no word timings.")
+    if not scored:
+        return log("Nothing to report yet.")
+
+    total = sum(d for _, _, d, _ in scored) / 3600
     log(f"\nHours kept at each setting (of {total:.1f} h aligned):\n")
     gaps = (2, 6, 15, 10 ** 6)
     log(f"  {'min score':>10}" + "".join(
         f"{('extra<=' + str(g)) if g < 10 ** 6 else 'any extra':>12}" for g in gaps))
     for thr in (0.60, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95):
-        cells = []
-        for g in gaps:
-            h = sum(dur.get(r["id"], 0) for r in ok
-                    if r["prob"] >= thr and r.get("gap", 0) <= g) / 3600
-            cells.append(f"{h:>12.1f}")
+        cells = [f"{sum(d for p, g, d, _ in scored if p >= thr and g <= lim) / 3600:>12.1f}"
+                 for lim in gaps]
         log(f"  {thr:>10.2f}" + "".join(cells))
-    vals = sorted(r.get("gap", 0) for r in ok)
-    if vals:
-        def pct(p):
-            return vals[min(len(vals) - 1, int(len(vals) * p / 100))]
-        log("\nCluster sizes across these clips (how many clips sit below each value):")
-        log("   50% of clips  75%   90%   95%   99%   worst")
-        log(f"   {pct(50):>11}{pct(75):>6}{pct(90):>6}{pct(95):>6}{pct(99):>6}{vals[-1]:>8}")
-        log("  A clean clip should sit near 0 to 2. Set the limit above the 90% mark.")
-    log("\nPick a row and a column, then rebuild with those numbers:")
-    log("  python data_pipeline/align_clean.py --root E:/AZ_ASR_DATA --rebuild-only "
-        "--min-clip-prob 0.85 --max-gap 6")
+
+    vals = sorted(g for _, g, _, _ in scored)
+
+    def pct(p):
+        return vals[min(len(vals) - 1, int(len(vals) * p / 100))]
+
+    log("\nCluster sizes across these clips (how many clips sit below each value):")
+    log("   50% of clips  75%   90%   95%   99%   worst")
+    log(f"   {pct(50):>11}{pct(75):>6}{pct(90):>6}{pct(95):>6}{pct(99):>6}{vals[-1]:>8}")
+
+    cuts = Counter(c for _, _, _, c in scored)
+    n = sum(cuts.values())
+    log(f"\nWords trimmed per clip, at --trim-prob {args.trim_prob} "
+        f"and --max-trim-words {args.max_trim_words}:")
+    log("  " + ", ".join(f"{k} cut: {100 * v / n:.0f}%" for k, v in sorted(cuts.items())))
+    log("\nPick your numbers, then rebuild (this takes seconds):")
+    log("  python data_pipeline/align_clean.py --root E:/AZ_ASR_DATA --rebuild-only \\")
+    log("      --min-clip-prob 0.80 --max-gap 6 --trim-prob 0.10 --max-trim-words 1")
 
 
 def main():
@@ -402,12 +483,20 @@ def main():
                     help="biggest allowed cluster of unexplained sounds")
     ap.add_argument("--restart", action="store_true", help="ignore previous alignment results")
     ap.add_argument("--device", default=None)
+    ap.add_argument("--full-precision", action="store_true",
+                    help="slower but safest numerics")
     ap.add_argument("--min-word-prob", type=float, default=0.25)
     ap.add_argument("--min-clip-prob", type=float, default=0.45)
     ap.add_argument("--max-weak-share", type=float, default=0.35)
-    ap.add_argument("--max-trim-share", type=float, default=0.30)
     ap.add_argument("--edge-seconds", type=float, default=0.5)
     ap.add_argument("--min-words", type=int, default=2)
+    ap.add_argument("--trim-prob", type=float, default=0.10,
+                    help="a word is treated as absent below this match score")
+    ap.add_argument("--max-trim-words", type=int, default=1,
+                    help="most words that may be removed from each end")
+    ap.add_argument("--min-frames-per-letter", type=float, default=1.6,
+                    help="below this, a word looks squashed in, so probably not spoken")
+    ap.add_argument("--explain", help="print the word by word timings for one clip id")
     ap.add_argument("--max-seconds", type=float, default=30.0)
     args = ap.parse_args()
 
@@ -416,8 +505,10 @@ def main():
     root = Path(args.root).resolve()
     man = root / "manifests"
 
+    if args.explain:
+        return explain(root, args.explain, args)
     if args.report:
-        return threshold_report(root)
+        return threshold_report(root, args)
     if args.rebuild_only:
         return rebuild(root, args)
 
@@ -453,6 +544,10 @@ def main():
     processor = AutoProcessor.from_pretrained(MODEL_ID, target_lang=TARGET_LANG)
     model = Wav2Vec2ForCTC.from_pretrained(MODEL_ID, target_lang=TARGET_LANG,
                                            ignore_mismatched_sizes=True).to(device).eval()
+    half = device == "cuda" and not args.full_precision
+    if half:
+        model = model.half()
+        log("Running in half precision, roughly twice as fast. Use --full-precision to turn off.")
     vocab = processor.tokenizer.get_vocab()
     blank = model.config.pad_token_id or 0
     log(f"Model ready. Alphabet size: {len(vocab)}\n")
@@ -460,8 +555,7 @@ def main():
     stats = Counter()
     fh = open(out_path, "w" if args.restart else "a", encoding="utf-8")
     for c in tqdm(todo, desc="aligning", unit="clip"):
-        rec = dict(id=c["id"], source=c["source"], text=c["text"], prob=0.0,
-                   words_in=0, words_out=0, reason="", gap=0.0)
+        rec = dict(id=c["id"], source=c["source"], reason="", gap=0, w=[])
         try:
             if c["duration"] > args.max_seconds:
                 rec["reason"] = "too_long"
@@ -481,24 +575,29 @@ def main():
                 rec["reason"] = "no_usable_text"
                 raise StopIteration
             inputs = processor(wav, sampling_rate=sr, return_tensors="pt")
-            with torch.no_grad():
-                logits = model(inputs.input_values.to(device)).logits[0]
-            logp = torch.log_softmax(logits.float(), dim=-1).cpu().numpy()
+            values = inputs.input_values.to(device)
+            with torch.inference_mode():
+                logits = model(values.half() if half else values).logits[0].float()
+                if half and not torch.isfinite(logits).all():
+                    # rare, but half precision can overflow: redo this clip safely
+                    logits = model.float()(values).logits[0].float()
+                    model.half()
+            logp = torch.log_softmax(logits, dim=-1).cpu().numpy()
             timings = word_timings(words, ids, logp, blank)
             if timings is None:
                 rec["reason"] = "text_longer_than_audio"
                 raise StopIteration
             merged = merge_by_original(timings, owner, original)
-            keep_a, keep_b, prob, reason = decide(merged, len(wav) / sr, args)
-            kept_text = " ".join(original[keep_a:keep_b])
-            gap = uncovered_symbols(merged[keep_a:keep_b], logp, blank)
-            rec.update(text=kept_text, prob=prob, words_in=len(original),
-                       words_out=keep_b - keep_a, reason=reason, gap=gap)
+            rec["w"] = [[round(m["prob"], 4), m["frames"],
+                         round(m["start"], 2) if m["start"] is not None else -1.0,
+                         round(m["end"], 2) if m["end"] is not None else -1.0]
+                        for m in merged]
+            rec["gap"] = uncovered_symbols(merged, logp, blank)
         except StopIteration:
             pass
         except Exception as e:
             rec["reason"] = f"error_{type(e).__name__}"
-        stats[rec["reason"] or "ok"] += 1
+        stats[rec["reason"] or "aligned"] += 1
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         fh.flush()
     fh.close()
